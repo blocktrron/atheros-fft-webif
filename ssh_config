@@ -1,0 +1,10 @@
+# Used with ssh -F, which unlike -o also applies to jump hosts.
+# Host keys are not checked or stored: APs get a new one on every reflash.
+StrictHostKeyChecking no
+UserKnownHostsFile /dev/null
+GlobalKnownHostsFile /dev/null
+# Hides the "Permanently added ..." warning
+LogLevel ERROR
+
+Include ~/.ssh/config
+Include /etc/ssh/ssh_config

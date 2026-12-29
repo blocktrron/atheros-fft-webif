@@ -1,4 +1,6 @@
+import json
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -12,11 +14,11 @@ class Test(unittest.TestCase):
 
     def test_parser_split_and_resync(self):
         one = s.encode(5180, "HT20", np.full(56, -100.0))
-        p, got = s.Parser(), []
-        stream = one + b"\xff\xff\xff" + one + b"\xf0\x00\x02{}"
+        p, got = s.Parser(s.SIZES), []
+        stream = one + b"\xff\xff\xff" + one
         for i in range(0, len(stream), 7):
             got += p.feed(stream[i:i + 7])
-        self.assertEqual([t for t, _ in got], [1, 1, s.MSG])
+        self.assertEqual([t for t, _ in got], [1, 1])
         self.assertEqual(p.skipped, 3)
 
     def tone(self, freq, width, at, driver="ath9k"):
@@ -24,7 +26,7 @@ class Test(unittest.TestCase):
         df = s.DF[driver]
         dbm = np.full(n, -110.0)
         dbm[round((at - start) / df)] = -60
-        (typ, payload), = s.Parser().feed(s.encode(freq, width, dbm, driver))
+        (typ, payload), = s.Parser(s.SIZES).feed(s.encode(freq, width, dbm, driver))
         (got, mw), = s.decode(typ, [payload])
         i = mw[0].argmax()
         self.assertEqual(got, start)
@@ -49,6 +51,46 @@ class Test(unittest.TestCase):
             (start, mw), = s.decode(3, [rec.tobytes()])
             self.assertEqual((start, mw.shape), (5168, (1, 128)))
             self.assertAlmostEqual(10 * np.log10(mw.sum()), -65, places=3)
+
+    def hub(self, phys):
+        hub = s.Hub(SimpleNamespace(demo=False))
+        hub.busy = {}
+        hub.on_data([(s.MSG, json.dumps({"model": "test", "phys": phys}).encode())])
+        return hub
+
+    def test_radios_are_independent(self):
+        phy = lambda n: {"name": n, "driver": "ath9k", "vht": False, "spectral": True, "freqs": [2412, 5180, 5200]}
+        hub = self.hub([phy("phy0"), phy("phy1")])
+        a, b = hub.radios
+        self.assertEqual([r.cfg["tune"] for r in hub.radios], ["5180:HT20", "2412:HT20"])
+        b.configure({"tune": "5180:HT20"})  # same channel, so only the index tells them apart
+        for r in hub.radios:
+            self.assertEqual(r.command(True)["phy"], r.name)
+        one = s.encode(5180, "HT20", np.full(56, -100.0))
+        frame = lambda i, d: bytes([s.DATA]) + (len(d) + 1).to_bytes(2, "big") + bytes([i]) + d
+        # samples of both radios split across interleaved chunks
+        stream = frame(0, one[:30]) + frame(1, one + one[:9]) + frame(0, one[30:]) + frame(1, one[9:])
+        hub.on_data(s.Parser(s.AGENT).feed(stream))
+        self.assertEqual((a.grid.samples, b.grid.samples), (1, 2))
+        self.assertEqual((a.parser.skipped, b.parser.skipped), (0, 0))
+        self.assertEqual(b.grid.frame(1, True)[:4], b"\x01\x00\x01\x00")
+        a.configure({"on": False})
+        self.assertTrue(a.command(True)["stop"])
+        self.assertIsNotNone(b.grid)
+        # a busy interface pins only its own radio
+        hub.on_message({"busy": {"phy1": {"dev": "wlan1", "freq": 5200, "width": 20, "center": 5200}}})
+        self.assertEqual((a.changed, b.changed), (False, True))
+        self.assertEqual(b.command(True)["steps"], [[5200, "HT20"]])
+        # settings survive a reconnect
+        hub.on_message({"model": "test", "phys": [phy("phy0"), phy("phy1")]})
+        self.assertEqual([r.cfg["on"] for r in hub.radios], [False, True])
+
+    def test_radio_without_spectral_support(self):
+        phy = lambda n, ok: {"name": n, "driver": "ath9k", "vht": False, "spectral": ok, "freqs": [5180]}
+        hub = self.hub([phy("phy0", False), phy("phy1", True)])
+        self.assertEqual([r.changed for r in hub.radios], [False, True])
+        with self.assertRaises(RuntimeError):
+            self.hub([phy("phy0", False)])
 
     def test_sweeps(self):
         r9 = lambda f: {"driver": "ath9k", "vht": False, "freqs": list(f)}

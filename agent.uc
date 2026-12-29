@@ -1,11 +1,15 @@
-// Runs on the AP, fed over SSH. stdout: raw ath9k/ath10k FFT TLVs, interleaved with
-// our own TLVs (type 0xf0, JSON). stdin: one JSON command per line; EOF = quit.
+// Runs on the AP, fed over SSH. stdout: TLVs, either JSON (type 0xf0) or a chunk of one
+// radio's raw ath9k/ath10k FFT stream (type 0xf1, prefixed with the radio's index in the
+// "phys" message). stdin: one JSON command per line, each for one radio; EOF = quit.
+// The next command must not be sent before the previous one is acknowledged.
 import * as fs from 'fs';
 import * as uloop from 'uloop';
 
 const DBG = '/sys/kernel/debug/ieee80211';
-let cur = null, step = 0, hop_at = 0, beat_at = 0, busy_at = 0, data_at = 0, timer;
-let downed = [];      // the user's interfaces we took down
+let names = [];       // all radios, in the order of the "phys" message
+let active = {};      // phy -> settings and progress of a radio that is sampling
+let downed = {};      // phy -> the user's interfaces we took down
+let beat_at = 0, busy_at = 0, timer;
 let busy_last = '';
 
 function now() { let c = clock(true); return c[0] * 1000 + c[1] / 1000000; }
@@ -15,10 +19,9 @@ function out(data) {
 		uloop.end();
 }
 
-function msg(o) {
-	let s = sprintf('%J', o);
-	out(chr(0xf0, length(s) >> 8, length(s) & 255) + s);
-}
+function tlv(type, s) { out(chr(type, length(s) >> 8, length(s) & 255) + s); }
+
+function msg(o) { tlv(0xf0, sprintf('%J', o)); }
 
 function run(cmd) {
 	let p = fs.popen(cmd + ' 2>&1', 'r'), o = trim(p.read('all') ?? '');
@@ -57,17 +60,21 @@ function is_ar93xx(phy) {
 	return index(fs.readfile(`${dev}/of_node/compatible`) ?? 'ar9130', 'ar9130') < 0;
 }
 
-function needs_cck(s) { return cur.ar93xx && s[0] > 5000 && s[1] != 'HT20'; }
+function needs_cck(r) {
+	let s = r.steps[r.step];
+	return r.ar93xx && s[0] > 5000 && s[1] != 'HT20';
+}
 
 // One bin is 343.75 kHz in all three cases
 const ATH10K_BINS = { HT20: 64, 'HT40+': 128, 'HT40-': 128, '80MHz': 256 };
 
 function drain(phy, discard) {
 	let f = fs.open(dbg(phy, 'spectral_scan0'), 'r'), d, got = false;
+	let id = chr(index(names, phy));
 	if (!f) return got;
 	for (let i = 0; i < 32 && length(d = f.read(32768)); i++) {
 		got = true;
-		if (!discard) out(d);
+		if (!discard) tlv(0xf1, id + d);
 	}
 	f.close();
 	return got;
@@ -95,26 +102,27 @@ function report_busy() {
 	busy_last = s;
 }
 
-function restore() {
-	for (let d in downed) run(`ip link set ${d} up`);
-	downed = [];
+function restore(phy) {
+	for (let d in downed[phy] ?? []) run(`ip link set ${d} up`);
+	delete downed[phy];
 }
 
-function tune() {
-	let s = cur.steps[step];
-	return (cur.follow ? null : run(`iw dev fft-${cur.phy} set freq ${s[0]} ${s[1]}`)) ??
-		(needs_cck(s) ? cck_disable(cur.phy, false) : null) ??
-		(cur.ath10k ? put(cur.phy, 'spectral_bins', ATH10K_BINS[s[1]]) : null) ??
-		put(cur.phy, 'spectral_scan_ctl', 'background') ??
-		put(cur.phy, 'spectral_scan_ctl', 'trigger');
+function tune(r) {
+	let s = r.steps[r.step];
+	return (r.follow ? null : run(`iw dev fft-${r.phy} set freq ${s[0]} ${s[1]}`)) ??
+		(needs_cck(r) ? cck_disable(r.phy, false) : null) ??
+		(r.ath10k ? put(r.phy, 'spectral_bins', ATH10K_BINS[s[1]]) : null) ??
+		put(r.phy, 'spectral_scan_ctl', 'background') ??
+		put(r.phy, 'spectral_scan_ctl', 'trigger');
 }
 
-function stop() {
-	if (!cur) return;
-	put(cur.phy, 'spectral_scan_ctl', 'disable');
-	if (needs_cck(cur.steps[step])) cck_disable(cur.phy, true);
-	if (!cur.follow) run(`iw dev fft-${cur.phy} del`);
-	cur = null;
+function stop(phy) {
+	let r = active[phy];
+	if (!r) return;
+	put(phy, 'spectral_scan_ctl', 'disable');
+	if (needs_cck(r)) cck_disable(phy, true);
+	if (!r.follow) run(`iw dev fft-${phy} del`);
+	delete active[phy];
 }
 
 function start(c) {
@@ -122,12 +130,13 @@ function start(c) {
 		return `${c.phy}: driver has no spectral scan support`;
 	let dev = `fft-${c.phy}`;
 	if (fs.access(`/sys/class/net/${dev}`)) run(`iw dev ${dev} del`);
-	cur = c; step = 0;
+	active[c.phy] = c;
+	c.step = 0;
 	c.ath10k = driver(c.phy) == 'ath10k';
 	c.ar93xx = !c.ath10k && is_ar93xx(c.phy);
 	if (c.takeover)
 		for (let d in vifs(c.phy)) {
-			push(downed, d);
+			push(downed[c.phy] ??= [], d);
 			run(`ip link set ${d} down`);
 		}
 	let err = (c.follow ? null :
@@ -137,10 +146,10 @@ function start(c) {
 			put(c.phy, 'spectral_short_repeat', c.short_repeat) ??
 			put(c.phy, 'spectral_period', c.period) ??
 			put(c.phy, 'spectral_fft_period', c.fft_period));
-	if (!err) { drain(c.phy, true); err = tune(); }
-	if (err) stop();
-	data_at = now();
-	hop_at = data_at + c.dwell;
+	if (!err) { drain(c.phy, true); err = tune(c); }
+	if (err) stop(c.phy);
+	c.data_at = now();
+	c.hop_at = c.data_at + c.dwell;
 	return err;
 }
 
@@ -153,6 +162,7 @@ function info() {
 		for (let m in match(caps, /\* ([0-9]+)(\.[0-9]+)? MHz \[[0-9]+\] \(([^)]*)\)/g))
 			if (m[3] != 'disabled') push(freqs, +m[1]);
 		p.close();
+		push(names, phy);
 		push(phys, { name: phy, driver: driver(phy), freqs, vht: index(caps, 'VHT Capabilities') >= 0,
 			spectral: !!fs.access(dbg(phy, 'spectral_scan_ctl')) });
 	}
@@ -164,35 +174,38 @@ uloop.init();
 report_busy();
 info();
 
-let last_phy;
 let input = uloop.handle(fs.stdin, () => {
 	let l = fs.stdin.read('line');
 	if (!length(l)) return uloop.end();
 	let c = json(l);
-	stop();
-	if (!c.takeover || c.phy != last_phy) restore();
-	last_phy = c.phy;
+	stop(c.phy);
+	if (!c.takeover) restore(c.phy);
 	msg({ ack: c.id, error: c.stop ? null : start(c) });
 }, uloop.ULOOP_READ);
 
-timer = uloop.timer(40, () => {
+function service(r) {
+	if (drain(r.phy)) r.data_at = now();
 	let t = now();
-	if (cur) {
-		if (drain(cur.phy)) data_at = t;
-		// a chip reset stops the sampling, so start it again when it stalls
-		if (length(cur.steps) > 1 ? t >= hop_at : t - data_at > (cur.ath10k ? 500 : 2000)) {
-			data_at = t;
-			step = (step + 1) % length(cur.steps);
-			let err = tune();
-			if (err) { stop(); msg({ error: err }); }
-			hop_at = now() + (cur?.dwell ?? 0);
-		}
-	}
+	// a chip reset stops the sampling, so start it again when it stalls
+	if (length(r.steps) > 1 ? t < r.hop_at : t - r.data_at <= (r.ath10k ? 500 : 2000))
+		return;
+	r.data_at = t;
+	r.step = (r.step + 1) % length(r.steps);
+	let err = tune(r);
+	if (err) { stop(r.phy); msg({ phy: r.phy, error: err }); }
+	r.hop_at = now() + r.dwell;
+}
+
+timer = uloop.timer(40, () => {
+	for (let r in values(active)) service(r);
+	let t = now();
 	if (t >= beat_at) { msg({ beat: true }); beat_at = t + 1000; }
 	if (t >= busy_at) { report_busy(); busy_at = now() + 3000; }
 	timer.set(40);
 });
 
 uloop.run();
-stop();
-restore();
+for (let phy in names) {
+	stop(phy);
+	restore(phy);
+}

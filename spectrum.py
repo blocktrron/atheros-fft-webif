@@ -33,13 +33,15 @@ ATH10K = np.dtype([("width", "u1"), ("freq", ">u2"), ("freq2", ">u2"), ("noise",
 SIZES = {1: {HT20.itemsize}, 2: {HT40.itemsize},
          3: {ATH10K.itemsize + n for n in (64, 128, 256)}}
 BLOCKS80 = (5180, 5260, 5500, 5580, 5660, 5745)  # lowest channel of each 80 MHz block
-MSG = 0xF0
+MSG, DATA = 0xF0, 0xF1
+AGENT = {MSG: range(16384), DATA: range(1, 32770)}  # framing around the radios' own streams
 
 
 class Parser:
-    """Splits the agent's byte stream into TLVs, resynchronising on garbage."""
+    """Splits a byte stream into TLVs of the given types and sizes, resynchronising on garbage."""
 
-    def __init__(self):
+    def __init__(self, sizes):
+        self.sizes = sizes
         self.buf = bytearray()
         self.skipped = 0
 
@@ -48,7 +50,7 @@ class Parser:
         buf, pos, out = self.buf, 0, []
         while len(buf) - pos >= 3:
             typ, length = struct.unpack_from(">BH", buf, pos)
-            if not (length in SIZES[typ] if typ in SIZES else typ == MSG and length < 16384):
+            if length not in self.sizes.get(typ, ()):
                 pos += 1
                 self.skipped += 1
                 continue
@@ -148,14 +150,14 @@ class Grid:
         self.peak[i:i + n] = np.maximum(self.peak[i:i + n], mw.max(axis=0))
         self.samples += len(mw)
 
-    def frame(self, commit):
+    def frame(self, radio, commit):
         ok = self.cnt > 0
         rows = []
         for mw in (self.sum / np.maximum(self.cnt, 1), self.peak):
             row = np.full(self.n, MISSING, "<i2")
             row[ok] = np.round(100 * np.log10(mw[ok]))  # 0.1 dBm
             rows.append(row.tobytes())
-        return struct.pack("<IId", commit, self.samples, time.time() * 1000) + b"".join(rows)
+        return struct.pack("<HHId", commit, radio, self.samples, time.time() * 1000) + b"".join(rows)
 
 
 def steps_for(tune, radio):
@@ -186,171 +188,228 @@ def steps_for(tune, radio):
     return [[int(m[1]), m[2]]]
 
 
-class Hub:
-    def __init__(self, args):
-        self.args = args
-        self.clients = set()
-        self.cfg = {"phy": None, "tune": "5180:HT20", "period": 20, "dwell": 60,
-                    "takeover": False}
-        self.status = {"connected": False, "error": None, "phys": [], "model": "", "busy": {}, "demo": args.demo}
-        self.grid = None
-        self.steps = []
-        self.last_start = None
-        self.wake = asyncio.Event()
-        self.pending = None  # id of the command the agent has not acknowledged yet
-        self.cmd_id = 0
+class Radio:
+    """One radio of the AP: its settings, and the samples collected for the current tuning."""
 
-    # --- browser side ---
+    def __init__(self, hub, index, info, cfg):
+        self.hub, self.index, self.info = hub, index, info
+        self.name, self.driver = info["name"], info["driver"]
+        self.usable = bool(info["spectral"] and info["freqs"])
+        self.cfg = cfg or {"on": True, "tune": self.default_tune(), "period": 20, "dwell": 60,
+                           "takeover": False}
+        self.busy = self.error = None
+        self.parser = Parser(SIZES)
+        self.changed = self.usable  # settings the agent has not been sent yet
+        self.reset()
+
+    def default_tune(self):
+        """Radios that cover the same channels start out on different ones."""
+        taken = [r.cfg["tune"] for r in self.hub.radios]
+        free = [t for f in (5180, 2412, 5500, *self.info["freqs"])
+                if f in self.info["freqs"] and (t := f"{f}:HT20") not in taken]
+        return free[0] if free else f"{(self.info['freqs'] or [0])[0]}:HT20"
+
+    def reset(self):
+        self.grid, self.steps, self.last_start = None, [], None
+
     def state(self):
         g = self.grid
-        return json.dumps({"type": "state", **self.status, "cfg": self.cfg,
-                           "grid": g and {"f0": g.f0, "df": g.df, "n": g.n, "steps": self.steps}})
+        return {**self.info, "usable": self.usable, "cfg": self.cfg, "busy": self.busy, "error": self.error,
+                "grid": g and {"f0": g.f0, "df": g.df, "n": g.n, "steps": self.steps}}
 
-    def publish(self):
-        broadcast(self.clients, self.state())
-
-    async def client(self, ws):
-        self.clients.add(ws)
-        if len(self.clients) == 1:
-            self.wake.set()
-        try:
-            await ws.send(self.state())
-            async for raw in ws:
-                try:
-                    new = json.loads(raw)
-                    cfg = dict(self.cfg)
-                    if "phy" in new:
-                        cfg["phy"] = str(new["phy"])
-                    if "tune" in new:
-                        cfg["tune"] = str(new["tune"])
-                    if "period" in new:
-                        cfg["period"] = min(255, max(0, int(new["period"])))
-                    if "dwell" in new:
-                        cfg["dwell"] = min(1000, max(40, int(new["dwell"])))
-                    if cfg["phy"] != self.cfg["phy"]:
-                        cfg["takeover"] = False
-                    if "takeover" in new:
-                        cfg["takeover"] = bool(new["takeover"])
-                    steps_for(cfg["tune"], self.radio(cfg["phy"]))
-                    self.cfg = cfg
-                    self.status["error"] = None
-                    self.wake.set()
-                except (ValueError, TypeError, KeyError) as e:
-                    self.status["error"] = str(e)
-                    self.publish()
-        finally:
-            self.clients.discard(ws)
-            if not self.clients:
-                self.wake.set()
-
-    def radio(self, name):
-        for p in self.status["phys"]:
-            if p["name"] == name:
-                return p
-        raise ValueError(f"no such radio: {name}")
+    def configure(self, new):
+        cfg = dict(self.cfg)
+        if "tune" in new:
+            cfg["tune"] = str(new["tune"])
+        if "period" in new:
+            cfg["period"] = min(255, max(0, int(new["period"])))
+        if "dwell" in new:
+            cfg["dwell"] = min(1000, max(40, int(new["dwell"])))
+        for k in ("on", "takeover"):
+            if k in new:
+                cfg[k] = bool(new[k])
+        if not self.usable:
+            raise ValueError("this radio cannot sample")
+        steps_for(cfg["tune"], self.info)
+        self.cfg, self.error, self.changed = cfg, None, True
 
     def plan(self):
         """(steps, follow): follow means watching the channel an active interface pins."""
-        busy = self.status["busy"].get(self.cfg["phy"])
+        busy = self.busy
         if busy and not self.cfg["takeover"]:
             width = "HT20" if busy["width"] <= 20 else \
                 "80MHz" if busy["width"] >= 80 and block80(busy["freq"]) else \
                 "HT40+" if busy["center"] > busy["freq"] else "HT40-"
             return [[busy["freq"], width]], True
-        return steps_for(self.cfg["tune"], self.radio(self.cfg["phy"])), False
+        return steps_for(self.cfg["tune"], self.info), False
 
-    # --- AP side ---
-    async def controller(self, send):
-        """Sends the newest configuration, one command at a time."""
-        while True:
-            await self.wake.wait()
-            self.wake.clear()
-            while self.pending is not None:
-                await asyncio.sleep(0.02)
-            self.cmd_id += 1
-            if self.clients:
-                self.steps, follow = self.plan()
-                self.driver = self.radio(self.cfg["phy"])["driver"]
-                self.grid, self.last_start = Grid(self.steps, self.driver), None
-                cmd = {"id": self.cmd_id, "phy": self.cfg["phy"], "steps": self.steps,
-                       "follow": follow, "takeover": self.cfg["takeover"],
-                       "dwell": self.cfg["dwell"], "period": self.cfg["period"],
-                       "fft_period": 15, "short_repeat": 1}
-            else:
-                cmd = {"id": self.cmd_id, "stop": True}
-            self.pending = self.cmd_id
-            await send(cmd)
-            self.publish()
+    def set_busy(self, busy):
+        self.busy = busy
+        if self.steps and self.plan()[0] != self.steps:
+            self.changed = True
 
-    async def framer(self):
-        """Fixed tuning: 25 rows/s. Sweeps commit a row per sweep, see on_samples."""
-        while True:
-            await asyncio.sleep(0.04 if len(self.steps) < 2 else 0.1)
-            if self.grid and self.grid.samples:
-                fixed = len(self.steps) < 2
-                broadcast(self.clients, self.grid.frame(fixed))
-                if fixed:
-                    self.grid.clear()
+    def command(self, watched):
+        """Starts a new grid and returns the agent command for the current settings."""
+        self.changed = False
+        self.reset()
+        if not watched or not self.cfg["on"]:
+            return {"phy": self.name, "stop": True}
+        self.steps, follow = self.plan()
+        self.grid = Grid(self.steps, self.driver)
+        return {"phy": self.name, "steps": self.steps, "follow": follow,
+                "takeover": self.cfg["takeover"], "dwell": self.cfg["dwell"],
+                "period": self.cfg["period"], "fft_period": 15, "short_repeat": 1}
 
-    def on_message(self, m):
-        if "phys" in m:
-            self.status.update(connected=True, phys=m["phys"], model=m["model"], error=None)
-            usable = [p for p in m["phys"] if p["spectral"]]
-            if not usable:
-                raise RuntimeError(f"{m['model']}: the driver was built without spectral scan support "
-                                   "(needs CONFIG_PACKAGE_ATH_SPECTRAL)")
-            if self.cfg["phy"] not in [p["name"] for p in usable]:
-                self.cfg["phy"] = usable[0]["name"]
-            radio = self.radio(self.cfg["phy"])
-            try:
-                steps_for(self.cfg["tune"], radio)
-            except ValueError:
-                self.cfg["tune"] = f"{radio['freqs'][0]}:HT20"
-            self.pending = None
-            self.wake.set()
-            self.publish()
-        elif "busy" in m:
-            self.status["busy"] = m["busy"]
-            if self.steps and self.plan()[0] != self.steps:
-                self.wake.set()
-            self.publish()
-        elif "ack" in m or "error" in m:
-            if m.get("ack") == self.pending:
-                self.pending = None
-            self.status["error"] = m.get("error")
-            self.publish()
+    def send_frame(self, commit):
+        broadcast(self.hub.clients, self.grid.frame(self.index, commit))
+        if commit:
+            self.grid.clear()
 
-    def on_data(self, tlvs):
+    def on_data(self, data):
         batch = {}
-        for typ, payload in tlvs:
-            if typ == MSG:
-                self.on_message(json.loads(payload))
-            else:
-                # keep order between steps: flush when the tuning changes
-                key = (typ, payload[1:3])
-                if batch and key not in batch:
-                    self.on_samples(batch)
-                    batch = {}
-                batch.setdefault(key, []).append(payload)
+        for typ, payload in self.parser.feed(data):
+            # keep order between steps: flush when the tuning changes
+            key = (typ, payload[1:3])
+            if batch and key not in batch:
+                self.on_samples(batch)
+                batch = {}
+            batch.setdefault(key, []).append(payload)
         self.on_samples(batch)
 
     def on_samples(self, batch):
-        if not self.grid or self.pending is not None:
+        if not self.grid or self.hub.pending and self.hub.pending[1] is self:
             return
         for (typ, _), payloads in batch.items():
             for start, mw in decode(typ, payloads):
                 if len(self.steps) > 1:
                     first = span(*self.steps[0], self.driver)[0]
                     if start == first and self.last_start not in (None, first):
-                        broadcast(self.clients, self.grid.frame(True))
-                        self.grid.clear()
+                        self.send_frame(True)
                     self.last_start = start
                 self.grid.add(start, mw)
+
+
+class Hub:
+    """Connects the browsers with the agent on the AP."""
+
+    def __init__(self, args):
+        self.args = args
+        self.clients = set()
+        self.status = {"connected": False, "error": None, "model": "", "demo": args.demo}
+        self.radios = []
+        self.wake = asyncio.Event()
+        self.pending = None  # (id, radio) of the command the agent has not acknowledged yet
+        self.cmd_id = 0
+
+    # --- browser side ---
+    def state(self):
+        return json.dumps({"type": "state", **self.status, "radios": [r.state() for r in self.radios]})
+
+    def publish(self):
+        broadcast(self.clients, self.state())
+
+    def radio(self, name):
+        return next((r for r in self.radios if r.name == name), None)
+
+    def viewers_changed(self):
+        for r in self.radios:
+            r.changed = r.usable
+        self.wake.set()
+
+    async def client(self, ws):
+        self.clients.add(ws)
+        if len(self.clients) == 1:
+            self.viewers_changed()
+        try:
+            await ws.send(self.state())
+            async for raw in ws:
+                radio = None
+                try:
+                    new = json.loads(raw)
+                    radio = self.radio(new["phy"])
+                    if radio:
+                        radio.configure(new)
+                        self.wake.set()
+                except (ValueError, TypeError, KeyError) as e:
+                    if radio:
+                        radio.error = str(e)
+                        self.publish()
+        finally:
+            self.clients.discard(ws)
+            if not self.clients:
+                self.viewers_changed()
+
+    # --- AP side ---
+    async def controller(self, send):
+        """Sends each radio's newest configuration, one command at a time."""
+        while True:
+            await self.wake.wait()
+            self.wake.clear()
+            while self.status["connected"] and (radio := next((r for r in self.radios if r.changed), None)):
+                self.cmd_id += 1
+                cmd = {"id": self.cmd_id, **radio.command(bool(self.clients))}
+                self.pending = self.cmd_id, radio
+                await send(cmd)
+                self.publish()
+                while self.pending is not None:
+                    await asyncio.sleep(0.02)
+
+    async def framer(self):
+        """Fixed tuning: 25 rows/s. Sweeps commit a row per sweep, see on_samples."""
+        tick = 0
+        while True:
+            await asyncio.sleep(0.04)
+            tick += 1
+            for r in self.radios:
+                fixed = len(r.steps) < 2
+                if r.grid and r.grid.samples and (fixed or tick % 3 == 0):
+                    r.send_frame(fixed)
+
+    def on_message(self, m):
+        if "phys" in m:
+            old = {r.name: r for r in self.radios}
+            self.radios = []
+            for i, info in enumerate(m["phys"]):
+                cfg = old[info["name"]].cfg if info["name"] in old else None
+                try:
+                    steps_for(cfg and cfg["tune"], info)
+                except ValueError:
+                    cfg = None  # new, or a different radio than before
+                self.radios.append(Radio(self, i, info, cfg))
+            self.status.update(connected=True, model=m["model"], error=None)
+            if not any(r.info["spectral"] for r in self.radios):
+                raise RuntimeError(f"{m['model']}: the driver was built without spectral scan support "
+                                   "(needs CONFIG_PACKAGE_ATH_SPECTRAL)")
+            for r in self.radios:
+                r.set_busy(self.busy.get(r.name))
+            self.wake.set()
+        elif "busy" in m:
+            self.busy = m["busy"]
+            for r in self.radios:
+                r.set_busy(self.busy.get(r.name))
+            self.wake.set()
+        elif "ack" in m:
+            if self.pending and m["ack"] == self.pending[0]:
+                radio, self.pending = self.pending[1], None
+                radio.error = m.get("error")
+        elif "error" in m:
+            if radio := self.radio(m["phy"]):
+                radio.error = m["error"]
+        else:
+            return
+        self.publish()
+
+    def on_data(self, tlvs):
+        for typ, payload in tlvs:
+            if typ == MSG:
+                self.on_message(json.loads(payload))
+            elif payload[0] < len(self.radios):
+                self.radios[payload[0]].on_data(payload[1:])
 
     async def session(self):
         script = "\n".join(l for l in (HERE / "agent.uc").read_text().splitlines()
                            if not l.startswith("//")).encode() + b"\n"
-        cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+        cmd = ["ssh", "-F", str(HERE / "ssh_config"), "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
                "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
         if self.args.jump:
             cmd += ["-J", self.args.jump]
@@ -371,7 +430,7 @@ class Hub:
             await proc.stdin.drain()
 
         proc.stdin.write(script)
-        parser = Parser()
+        parser = Parser(AGENT)
         async with Background(read_stderr(), self.controller(send)) as bg:
             try:
                 while data := await asyncio.wait_for(proc.stdout.read(65536), 25):
@@ -386,12 +445,12 @@ class Hub:
                     proc.kill()
 
     async def demo(self):
+        steps = {}
+
         async def send(cmd):
-            nonlocal steps
-            steps = cmd.get("steps", [])
+            steps[cmd["phy"]] = cmd.get("steps", [])
             self.pending = None
-        steps, i = [], 0
-        parser = Parser()
+        i = 0
         freqs = [*range(2412, 2463, 5), *range(5180, 5321, 20), *range(5500, 5701, 20),
                  *range(5745, 5826, 20)]
         self.on_message({"model": "Simulated AP",
@@ -401,18 +460,21 @@ class Hub:
             while True:
                 await asyncio.sleep(0.04)
                 bg.check()
-                if steps:
-                    i += 1
-                    self.on_data(parser.feed(demo_samples(*steps[i // 2 % len(steps)], 30, self.driver)))
+                i += 1
+                for r in self.radios:
+                    if todo := steps.get(r.name):
+                        r.on_data(demo_samples(*todo[i // 2 % len(todo)], 30, r.driver))
 
     async def run(self):
         while True:
-            self.pending = None
+            self.pending, self.busy = None, {}
             try:
                 await (self.demo() if self.args.demo else self.session())
             except (RuntimeError, OSError, TimeoutError) as e:
                 self.status.update(connected=False, error=str(e) or "AP stopped responding")
-                self.grid, self.steps = None, []
+                for r in self.radios:
+                    r.reset()
+                    r.changed = False
                 print("AP:", self.status["error"], "- retrying in 5 s", flush=True)
                 self.publish()
             await asyncio.sleep(5)
