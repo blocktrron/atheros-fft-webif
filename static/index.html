@@ -87,17 +87,19 @@ function update(r){
  q('error').hidden=!r.error;q('error').textContent=r.error||'';
  const F=r.freqs,has=f=>F.includes(f),two=F.filter(f=>f<3000),five=F.filter(f=>f>5000),sweeps=[];
  if(two.length)sweeps.push(['sweep2','2.4 GHz band']);if(five.length)sweeps.push(['sweep5','5 GHz band']);
- const wide=f=>r.driver==='ath10k'&&r.vht&&[5180,5260,5500,5580,5660,5745].some(b=>f===b&&[0,20,40,60].every(x=>has(b+x)));
+ const wide=f=>r.driver!=='ath9k'&&r.vht&&[5180,5260,5500,5580,5660,5745].some(b=>f===b&&[0,20,40,60].every(x=>has(b+x)));
+ const wide160=f=>r.driver==='mt76'&&r.bw160&&[5180,5500].some(b=>f===b&&[0,20,40,60,80,100,120,140].every(x=>has(b+x)));
  const row=(f,w)=>[f+':'+w,`Ch ${chan(f)}  ${f} MHz  ${w}`];
  if(pinned)options(q('tune'),[['',[['pinned',`Ch ${chan(b.freq)}  ${b.freq} MHz (set by ${b.dev})`]]]],'pinned');
  else options(q('tune'),[['Sweep',sweeps],['2.4 GHz',two.flatMap(f=>[row(f,'HT20'),...(has(f+20)?[row(f,'HT40+')]:[]),...(has(f-20)?[row(f,'HT40-')]:[])])],
-  ['5 GHz',five.flatMap(f=>{const k=f<5745?(f-5180)/20:(f-5745)/20,up=k%2===0;return[row(f,'HT20'),...(up&&has(f+20)?[row(f,'HT40+')]:[]),...(!up&&has(f-20)?[row(f,'HT40-')]:[]),...(wide(f)?[row(f,'80MHz')]:[])]})]].filter(g=>g[1].length),cfg.tune);
+  ['5 GHz',five.flatMap(f=>{const k=f<5745?(f-5180)/20:(f-5745)/20,up=k%2===0;return[row(f,'HT20'),...(up&&has(f+20)?[row(f,'HT40+')]:[]),...(!up&&has(f-20)?[row(f,'HT40-')]:[]),...(wide(f)?[row(f,'80MHz')]:[]),...(wide160(f)?[row(f,'160MHz')]:[])]})]].filter(g=>g[1].length),cfg.tune);
  q('on').checked=on;q('on').disabled=!r.usable;q('tune').disabled=!!pinned;q('tunebox').hidden=q('csv').hidden=!on;
  q('takebox').hidden=!on||!b&&!cfg.takeover;q('take').checked=cfg.takeover;q('taket').textContent=b?`Take over radio (disconnects ${b.dev})`:'Take over radio';
+ q('period').min=r.driver==='mt76'?10:0;
  for(const k of['period','dwell'])if(document.activeElement!==q(k))q(k).value=cfg[k];labels();
  q('periodbox').hidden=!on||r.driver==='ath10k';q('dwellbox').hidden=!on||pinned||!cfg.tune.startsWith('sweep');setGrid(r.grid);dirty=true;
 }
-function labels(){q('periodv').value=q('period').value;q('dwellv').value=q('dwell').value+' ms'}
+function labels(){q('periodv').value=q('period').value+(radio.driver==='mt76'?' ms':'');q('dwellv').value=q('dwell').value+' ms'}
 function onFrame(buf){
  if(!grid||buf.byteLength!==16+4*grid.n)return;
  const d=new DataView(buf),commit=d.getUint16(0,true),n=grid.n,avg=new Int16Array(buf,16,n),peak=new Int16Array(buf,16+2*n,n);

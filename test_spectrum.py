@@ -11,6 +11,7 @@ class Test(unittest.TestCase):
     def test_wire_sizes(self):
         self.assertEqual((s.HT20.itemsize + 3, s.HT40.itemsize + 3), (76, 155))
         self.assertEqual(s.ATH10K.itemsize + 3, 29)
+        self.assertEqual(s.IQ.itemsize + 3, 28)
 
     def test_parser_split_and_resync(self):
         one = s.encode(5180, "HT20", np.full(56, -100.0))
@@ -51,6 +52,44 @@ class Test(unittest.TestCase):
             (start, mw), = s.decode(3, [rec.tobytes()])
             self.assertEqual((start, mw.shape), (5168, (1, 128)))
             self.assertAlmostEqual(10 * np.log10(mw.sum()), -65, places=3)
+
+    def iq(self, *args, **head):
+        """Decodes one simulated mt76 record, with header fields replaced as given"""
+        np.random.seed(0)  # the record has random phases
+        (typ, payload), = s.Parser(s.SIZES).feed(s.encode(*args, "mt76"))
+        h = np.frombuffer(payload, s.IQ, 1).copy()
+        for k, v in head.items():
+            h[k] = v
+        return next(s.decode(typ, [h.tobytes() + payload[s.IQ.itemsize:]]), None)
+
+    def test_iq_tone_lands_on_frequency(self):
+        for freq, width, at in ((2437, "HT20", 2440), (2472, "HT40-", 2450), (5180, "HT40+", 5205),
+                                (5785, "80MHz", 5800), (5180, "160MHz", 5321.25)):
+            start, n = s.span(freq, width, "mt76")
+            i = round((at - start) / s.DF["mt76"])
+            dbm = np.full(n, -120.0)
+            dbm[i] = -60
+            got, mw = self.iq(freq, width, dbm)
+            self.assertEqual((got, mw.shape[1]), (start, n))
+            self.assertTrue((mw.argmax(axis=1) == i).all())
+            # the window spreads a tone over three bins
+            self.assertAlmostEqual(10 * np.log10(mw[:, i - 1:i + 2].sum(axis=1).mean()), -60, delta=.2)
+
+    def test_iq_sample_rate(self):
+        dbm = np.full(64, -90.0)
+        want = self.iq(2437, "HT20", dbm)
+        self.assertEqual(want[1].shape, (8192 // 64 - 1, 64))
+        np.testing.assert_array_equal(self.iq(2437, "HT20", dbm, rate=0)[1], want[1])  # old driver
+        self.assertEqual(self.iq(2437, "HT20", dbm, rate=80)[1].shape[1], 64)
+        self.assertIsNone(self.iq(2437, "HT20", dbm, rate=10))  # less than the channel
+
+    def test_iq_resync(self):
+        one = s.encode(5180, "80MHz", np.full(256, -100.0), "mt76")
+        p, got = s.Parser(s.SIZES), []
+        stream = one + one[:1000] + one + one  # the rest of a record is missing
+        for i in range(0, len(stream), 32768):
+            got += p.feed(stream[i:i + 32768])
+        self.assertEqual((got[0][1], got[-1][1]), (one[3:], one[3:]))
 
     def hub(self, phys):
         hub = s.Hub(SimpleNamespace(demo=False))
@@ -107,6 +146,25 @@ class Test(unittest.TestCase):
                           [5660, "HT40+"], [5700, "HT20"], [5745, "80MHz"], [5825, "HT20"]])
         with self.assertRaises(ValueError):
             s.steps_for("5660:80MHz", r10)
+
+    def test_mt76_settings(self):
+        phy = {"name": "phy1", "driver": "mt76", "vht": True, "bw160": True, "spectral": True,
+               "freqs": [*range(5180, 5321, 20), *range(5500, 5701, 20)]}
+        self.assertEqual(s.steps_for("5180:160MHz", phy), [[5180, "160MHz"]])
+        for other in ({"bw160": False}, {"driver": "ath10k"}, {"freqs": phy["freqs"][1:]}):
+            with self.assertRaises(ValueError):
+                s.steps_for("5180:160MHz", {**phy, **other})
+        self.assertEqual(s.steps_for("sweep5", phy)[0], [5180, "80MHz"])
+        hub = self.hub([phy])
+        r, = hub.radios
+        r.configure({"period": 0})
+        self.assertEqual(r.command(True)["period"], 10)
+        for width, centre, want in ((160, 5250, "160MHz"), (80, 5210, "80MHz"), (40, 5190, "HT40+"), (20, 5180, "HT20")):
+            hub.on_message({"busy": {"phy1": {"dev": "ap0", "freq": 5180, "width": width, "center": centre}}})
+            self.assertEqual(r.command(True)["steps"], [[5180, want]])
+        r.on_data(s.encode(5180, "HT20", np.full(64, -100.0), "mt76"))
+        self.assertEqual(r.grid.samples, 127)
+        self.assertEqual(len(r.grid.frame(0, True)), 16 + 4 * 64)
 
 
 if __name__ == "__main__":

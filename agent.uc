@@ -1,5 +1,5 @@
 // Runs on the AP, fed over SSH. stdout: TLVs, either JSON (type 0xf0) or a chunk of one
-// radio's raw ath9k/ath10k FFT stream (type 0xf1, prefixed with the radio's index in the
+// radio's raw ath9k/ath10k/mt76 sample stream (type 0xf1, prefixed with the radio's index in the
 // "phys" message). stdin: one JSON command per line, each for one radio; EOF = quit.
 // The next command must not be sent before the previous one is acknowledged.
 import * as fs from 'fs';
@@ -29,7 +29,7 @@ function run(cmd) {
 }
 
 function driver(phy) {
-	return filter(['ath9k', 'ath10k'], (d) => fs.access(`${DBG}/${phy}/${d}`))[0];
+	return filter(['ath9k', 'ath10k', 'mt76'], (d) => fs.access(`${DBG}/${phy}/${d}`))[0];
 }
 
 function dbg(phy, file) { return `${DBG}/${phy}/${driver(phy)}/${file}`; }
@@ -67,6 +67,9 @@ function needs_cck(r) {
 
 // One bin is 343.75 kHz in all three cases
 const ATH10K_BINS = { HT20: 64, 'HT40+': 128, 'HT40-': 128, '80MHz': 256 };
+
+// MT7981 records raw I/Q samples at this point of the receive path, at twice the channel width
+const MT76_TAP = '0x104';
 
 function drain(phy, discard) {
 	let f = fs.open(dbg(phy, 'spectral_scan0'), 'r'), d, got = false;
@@ -107,13 +110,19 @@ function restore(phy) {
 	delete downed[phy];
 }
 
+function trigger(r) {
+	let err = put(r.phy, 'spectral_scan_ctl', 'trigger');
+	return r.mt76 && index(err ?? '', 'busy') >= 0
+		? 'the driver refuses to sample now, as it does while the channel needs radar detection' : err;
+}
+
 function tune(r) {
 	let s = r.steps[r.step];
 	return (r.follow ? null : run(`iw dev fft-${r.phy} set freq ${s[0]} ${s[1]}`)) ??
 		(needs_cck(r) ? cck_disable(r.phy, false) : null) ??
 		(r.ath10k ? put(r.phy, 'spectral_bins', ATH10K_BINS[s[1]]) : null) ??
 		put(r.phy, 'spectral_scan_ctl', 'background') ??
-		put(r.phy, 'spectral_scan_ctl', 'trigger');
+		trigger(r);
 }
 
 function stop(phy) {
@@ -133,7 +142,8 @@ function start(c) {
 	active[c.phy] = c;
 	c.step = 0;
 	c.ath10k = driver(c.phy) == 'ath10k';
-	c.ar93xx = !c.ath10k && is_ar93xx(c.phy);
+	c.mt76 = driver(c.phy) == 'mt76';
+	c.ar93xx = !c.ath10k && !c.mt76 && is_ar93xx(c.phy);
 	if (c.takeover)
 		for (let d in vifs(c.phy)) {
 			push(downed[c.phy] ??= [], d);
@@ -142,7 +152,11 @@ function start(c) {
 	let err = (c.follow ? null :
 			run(`iw phy ${c.phy} interface add ${dev} type monitor flags none`) ??
 			run(`ip link set ${dev} up`)) ??
-		(c.ath10k ? null :
+		(c.ath10k ? null : c.mt76 ?
+			put(c.phy, 'spectral_tap', MT76_TAP) ??
+			put(c.phy, 'spectral_antenna', 0) ??
+			put(c.phy, 'spectral_count', 1) ??
+			put(c.phy, 'spectral_period', c.period) :
 			put(c.phy, 'spectral_short_repeat', c.short_repeat) ??
 			put(c.phy, 'spectral_period', c.period) ??
 			put(c.phy, 'spectral_fft_period', c.fft_period));
@@ -164,6 +178,7 @@ function info() {
 		p.close();
 		push(names, phy);
 		push(phys, { name: phy, driver: driver(phy), freqs, vht: index(caps, 'VHT Capabilities') >= 0,
+			bw160: !!match(caps, /HE160\/|Supported Channel Width: 160 MHz/),
 			spectral: !!fs.access(dbg(phy, 'spectral_scan_ctl')) });
 	}
 	msg({ phys, model: trim(fs.readfile('/tmp/sysinfo/model') ?? 'unknown') });
