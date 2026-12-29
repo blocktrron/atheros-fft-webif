@@ -35,9 +35,7 @@ IQ = np.dtype([("width", "u1"), ("freq", ">u2"), ("centre", ">u2"), ("band", "u1
                ("bits", "u1"), ("noise", "i1"), ("tap", ">u2"), ("rate", ">u2"), ("seq", ">u4"),
                ("time", ">u8")])
 IQ_TYPE, IQ_MAX = 0x80, 8192  # samples per capture
-# dBm of a sample with the power 1. The driver does not report the receive gain, so this is an
-# estimate: it puts the noise seen on quiet channels at -113 dBm per bin.
-IQ_LEVEL = {2: -129, 5: -122}
+IQ_LEVEL = {2: -129, 5: -122}  # see static/iq.js, which makes the spectrum of these samples
 SIZES = {1: {HT20.itemsize}, 2: {HT40.itemsize},
          3: {ATH10K.itemsize + n for n in (64, 128, 256)},
          IQ_TYPE: range(IQ.itemsize + 8, IQ.itemsize + 4 * IQ_MAX + 1, 8)}
@@ -85,9 +83,6 @@ def decode(typ, payloads):
     if typ == 3:
         yield from decode_ath10k(payloads)
         return
-    if typ == IQ_TYPE:
-        yield from decode_iq(payloads)
-        return
     df = DF["ath9k"]
     a = np.frombuffer(b"".join(payloads), HT20 if typ == 1 else HT40)
     if typ == 1:
@@ -121,25 +116,6 @@ def decode_ath10k(payloads):
         elif bins != want:
             continue
         yield float(h["freq"][0]) - width / 2, mw
-
-
-def decode_iq(payloads):
-    """These radios deliver raw samples, so the FFT is done here. Each one gives several rows."""
-    for p in payloads:
-        h = np.frombuffer(p, IQ, 1)[0]
-        width = int(h["width"])
-        rate = int(h["rate"]) or 2 * width  # the first version of the driver left it 0
-        size, bins = round(rate / DF["mt76"]), round(width / DF["mt76"])
-        iq = np.frombuffer(p, ">i2", offset=IQ.itemsize).astype(np.float32).reshape(-1, 2)
-        if not 0 < bins <= size <= len(iq):
-            continue
-        win = np.hanning(size + 1)[:-1]
-        rows = np.lib.stride_tricks.sliding_window_view(iq[:, 0] + 1j * iq[:, 1], size)[::size // 2]
-        spec = np.fft.fftshift(np.fft.fft(rows * win, axis=1), axes=1)
-        # the bins add up to the power of the samples
-        mw = np.abs(spec) ** 2 / (size * (win ** 2).sum()) * 10 ** (IQ_LEVEL[int(h["freq"]) // 1000] / 10)
-        # the samples cover more than the channel, but the receive filter cuts that off
-        yield float(h["centre"]) - width / 2, mw[:, (size - bins) // 2:(size + bins) // 2]
 
 
 def block80(freq):
@@ -210,8 +186,11 @@ def steps_for(tune, radio):
             hi = max((f for f in have if f <= 2472), default=0)
             steps = [[2412, "HT40+"], [hi, "HT40-"]]
         else:
-            steps = [[b, "80MHz"] for b in whole80]
-            covered = {b + x for b in whole80 for x in (0, 20, 40, 60)}
+            steps = [[b, "160MHz"] for b in whole160]
+            covered = {b + x for b in whole160 for x in range(0, 160, 20)}
+            whole80 = [b for b in whole80 if b not in covered]
+            steps += [[b, "80MHz"] for b in whole80]
+            covered |= {b + x for b in whole80 for x in (0, 20, 40, 60)}
             pairs = [f for f in (*range(5180, 5320, 40), *range(5500, 5700, 40), 5745, 5785)
                      if {f, f + 20} <= have - covered]
             steps += [[f, "HT40+"] for f in pairs]
@@ -258,7 +237,7 @@ class Radio:
     def state(self):
         g = self.grid
         return {**self.info, "usable": self.usable, "cfg": self.cfg, "busy": self.busy, "error": self.error,
-                "grid": g and {"f0": g.f0, "df": g.df, "n": g.n, "steps": self.steps}}
+                "grid": g and {"f0": g.f0, "df": g.df, "n": g.n, "steps": self.steps, "sweep": len(self.steps) > 1}}
 
     def configure(self, new):
         cfg = dict(self.cfg)
@@ -317,6 +296,10 @@ class Radio:
     def on_data(self, data):
         batch = {}
         for typ, payload in self.parser.feed(data):
+            if typ == IQ_TYPE:  # the browser does the FFT
+                broadcast(self.hub.clients, struct.pack("<HH", 2, self.index) +
+                          struct.pack(">BH", typ, len(payload)) + payload)
+                continue
             # keep order between steps: flush when the tuning changes
             key = (typ, payload[1:3])
             if batch and key not in batch:
@@ -562,7 +545,7 @@ def encode_iq(freq, width, dbm):
     x = (np.fft.ifft(np.fft.ifftshift(spec, axes=1), axis=1) * size).ravel()
     mhz = round(bins * DF["mt76"])
     head = np.array((mhz, freq, round(span(freq, width, "mt76")[0] + mhz / 2), freq > 5000, 0, 14, -95,
-                     0x104, 2 * mhz, 0, 0), IQ)
+                     0x104, 2 * mhz, int(time.monotonic() * 1000) & 0xffffffff, 0), IQ)
     data = np.clip(np.round(np.stack((x.real, x.imag), 1)), -8192, 8191).astype(">i2")
     return struct.pack(">BH", IQ_TYPE, head.nbytes + data.nbytes) + head.tobytes() + data.tobytes()
 
@@ -615,13 +598,17 @@ def demo_samples(freq, width, count, driver):
     return b"".join(encode(freq, width, dbm, driver) for dbm in out)
 
 
+FILES = {"/": ("index.html", "text/html"), "/iq.js": ("iq.js", "text/javascript")}
+
+
 def http(connection, request):
     if request.path == "/ws":
         return None
-    if request.path != "/":
+    if request.path not in FILES:
         return connection.respond(404, "not found\n")
-    body = (HERE / "static/index.html").read_bytes()
-    return Response(200, "OK", Headers({"Content-Type": "text/html; charset=utf-8",
+    name, kind = FILES[request.path]
+    body = (HERE / "static" / name).read_bytes()
+    return Response(200, "OK", Headers({"Content-Type": f"{kind}; charset=utf-8",
                                         "Content-Length": str(len(body)),
                                         "Cache-Control": "no-store", "Connection": "close"}), body)
 

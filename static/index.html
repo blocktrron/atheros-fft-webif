@@ -52,6 +52,7 @@ canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-a
 <div class="error" data-k="error" role="alert" hidden></div>
 <div class="plot"><canvas data-k="c"></canvas><div class="tip" data-k="tip" hidden></div></div>
 </section></template>
+<script src="iq.js"></script>
 <script>
 const $=id=>document.getElementById(id),NONE=-32768,ROWS=800,L=52,R=12;
 const css=getComputedStyle(document.documentElement),color=n=>css.getPropertyValue('--'+n);
@@ -74,11 +75,11 @@ function options(sel,items,val){const key=JSON.stringify(items);if(sel.dataset.k
 function Panel(name){
 const el=$('panel').content.firstElementChild.cloneNode(true),q=k=>el.querySelector(`[data-k=${k}]`),cv=q('c'),cx=cv.getContext('2d');
 el.setAttribute('aria-label',name);
-let radio,grid=null,view=[0,1],cur=null,smooth=null,hold=null,hist=[],head=0,mouse=null,dirty=true;
+let radio,grid=null,view=[0,1],cur=null,smooth=null,hold=null,hist=[],head=0,mouse=null,dirty=true,acc=null,last=null;
 let off=document.createElement('canvas'),ox=off.getContext('2d'),frames=0,samples=0,H=0,W=0,split=0,wfTop=0;
 function setGrid(g){
  const key=g&&JSON.stringify(g);if(key===(grid&&grid.key))return;
- grid=g&&{...g,key};cur=smooth=hold=null;hist=[];head=0;dirty=true;
+ grid=g&&{...g,key};cur=smooth=hold=acc=last=null;hist=[];head=0;dirty=true;
  if(g){view=[g.f0,g.f0+g.n*g.df];off.width=g.n;off.height=ROWS}
 }
 function update(r){
@@ -111,6 +112,22 @@ function onFrame(buf){
  if(commit){head=(head+ROWS-1)%ROWS;hist[head]={t:d.getFloat64(8,true),avg,peak};paint(head)}
  dirty=true;
 }
+// One record of raw samples. The antennas of a capture, or all steps of a sweep, make one row.
+function onRaw(buf){
+ const s=grid&&decodeIq(buf,4);if(!s)return;
+ const n=s.peak.length,o=Math.round((s.start-grid.f0)/grid.df);
+ if(o<0||o+n>grid.n||!grid.sweep&&n!==grid.n)return; // left over from the previous tuning
+ if(acc&&(grid.sweep?!o&&last:acc.seq!==s.seq))flushRaw(1);
+ if(!acc)acc={rows:0,sum:new Float64Array(grid.n),cnt:new Uint32Array(grid.n),peak:new Float64Array(grid.n)};
+ acc.seq=s.seq;acc.rows+=s.rows;acc.fresh=true;last=o;
+ for(let i=0;i<n;i++){acc.sum[o+i]+=s.sum[i];acc.cnt[o+i]+=s.rows;if(s.peak[i]>acc.peak[o+i])acc.peak[o+i]=s.peak[i]}
+}
+function flushRaw(commit){
+ const n=grid.n,b=new ArrayBuffer(16+4*n),d=new DataView(b),avg=new Int16Array(b,16,n),peak=new Int16Array(b,16+2*n,n),v=x=>x>0?Math.round(100*Math.log10(x)):NONE;
+ d.setUint16(0,commit,true);d.setUint32(4,acc.rows,true);d.setFloat64(8,Date.now(),true);
+ for(let i=0;i<n;i++){avg[i]=v(acc.sum[i]/(acc.cnt[i]||1));peak[i]=v(acc.peak[i])}
+ acc.fresh=false;if(commit)acc=null;onFrame(b);
+}
 function paint(r){const h=hist[r];if(!h)return;const im=ox.createImageData(grid.n,1),px=new Uint32Array(im.data.buffer),a=h[$('src').value],l=lo()*10,k=255/(hi()*10-l);
  for(let i=0;i<px.length;i++)px[i]=a[i]===NONE?0:lut[Math.max(0,Math.min(255,(a[i]-l)*k|0))];ox.putImageData(im,0,r)}
 function repaint(){if(grid)for(let r=0;r<ROWS;r++)paint(r);dirty=true}
@@ -121,6 +138,7 @@ function line(a,c,fill){cx.beginPath();let pen=false,x0=0,x=0;const i0=Math.max(
  for(let i=i0;i<=i1;i++){if(a[i]===NONE){pen=false;continue}x=X(grid.f0+i*grid.df);const y=Y(a[i]/10);pen?cx.lineTo(x,y):cx.moveTo(x,y);if(!pen)x0=x;pen=true}
  cx.strokeStyle=c;cx.lineWidth=fill?2:1.5;cx.lineJoin='round';cx.stroke()}
 function draw(){
+ if(acc&&acc.fresh)flushRaw(grid.sweep?0:1);
  if(!dirty)return;dirty=false;
  const r=cv.getBoundingClientRect(),dpr=devicePixelRatio;W=r.width;H=r.height;
  if(cv.width!==Math.round(W*dpr)||cv.height!==Math.round(H*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
@@ -158,7 +176,7 @@ for(const k of['period','dwell']){q(k).oninput=labels;q(k).onchange=e=>{send({ph
 q('csv').onclick=()=>{if(!hold)return;const v=x=>x===NONE?'':(x/10).toFixed(1);let s='freq_mhz,peak_dbm,average_dbm,max_hold_dbm\n';for(let i=0;i<grid.n;i++)s+=[(grid.f0+i*grid.df).toFixed(4),v(cur[i]),v(smooth[i]),v(hold[i])].join()+'\n';
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([s],{type:'text/csv'}));a.download=`spectrum-${name}.csv`;a.click();URL.revokeObjectURL(a.href)};
 const seen=new ResizeObserver(()=>dirty=true);seen.observe(cv);
-return{el,update,onFrame,draw,repaint,touch(){dirty=true},
+return{el,update,onFrame,onRaw,draw,repaint,touch(){dirty=true},
  resetHold(){if(hold)hold.fill(NONE);dirty=true},fullSpan(){if(grid)setView(-1e9,1e9)},
  levels(){const s=smooth?[...smooth].filter(v=>v!==NONE).sort((a,b)=>a-b):[];return s.length?[s[s.length*.1|0]/10,Math.max(...hold)/10]:null},
  tick(){q('rate').textContent=grid?`${samples} samples/s · ${frames} rows/s`:'';samples=frames=0},
@@ -170,7 +188,7 @@ function onState(s){
  each((p,name)=>{if(!s.radios.some(r=>r.name===name)){p.remove();panels.delete(name)}});
  for(const r of s.radios){if(!panels.has(r.name)){const p=Panel(r.name);panels.set(r.name,p);$('radios').append(p.el)}panels.get(r.name).update(r)}
 }
-function onFrame(buf){const r=state.radios[new DataView(buf).getUint16(2,true)];if(r)panels.get(r.name).onFrame(buf)}
+function onFrame(buf){const d=new DataView(buf),r=state.radios[d.getUint16(2,true)];if(r)panels.get(r.name)[d.getUint16(0,true)===2?'onRaw':'onFrame'](buf)}
 function labels(){$('lov').value=lo()+' dBm';$('hiv').value=hi()+' dBm'}
 function repaint(){labels();save();each(p=>p.repaint())}
 for(const k of['lo','hi','src'])$(k).oninput=repaint;$('map').oninput=()=>{makeLut();repaint()};

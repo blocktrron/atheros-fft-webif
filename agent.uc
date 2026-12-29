@@ -2,10 +2,12 @@
 // radio's raw ath9k/ath10k/mt76 sample stream (type 0xf1, prefixed with the radio's index in the
 // "phys" message). stdin: one JSON command per line, each for one radio; EOF = quit.
 // The next command must not be sent before the previous one is acknowledged.
+// With an address and a port as arguments it serves the page itself instead, see server.uc.
 import * as fs from 'fs';
 import * as uloop from 'uloop';
 
 const DBG = '/sys/kernel/debug/ieee80211';
+const web = ARGV[0] ? loadfile(`${sourcepath(0, true)}/server.uc`)() : null;
 let names = [];       // all radios, in the order of the "phys" message
 let active = {};      // phy -> settings and progress of a radio that is sampling
 let downed = {};      // phy -> the user's interfaces we took down
@@ -21,7 +23,7 @@ function out(data) {
 
 function tlv(type, s) { out(chr(type, length(s) >> 8, length(s) & 255) + s); }
 
-function msg(o) { tlv(0xf0, sprintf('%J', o)); }
+function msg(o) { web ? web.message(o) : tlv(0xf0, sprintf('%J', o)); }
 
 function run(cmd) {
 	let p = fs.popen(cmd + ' 2>&1', 'r'), o = trim(p.read('all') ?? '');
@@ -70,24 +72,25 @@ const ATH10K_BINS = { HT20: 64, 'HT40+': 128, 'HT40-': 128, '80MHz': 256 };
 
 // MT7981 records raw I/Q samples at this point of the receive path, at twice the channel width
 const MT76_TAP = '0x104';
+const MT76_RECORD = 32796;
 
 function drain(phy, discard) {
 	let f = fs.open(dbg(phy, 'spectral_scan0'), 'r'), d, got = false;
-	let id = chr(index(names, phy));
+	let id = index(names, phy);
 	if (!f) return got;
-	for (let i = 0; i < 32 && length(d = f.read(32768)); i++) {
+	for (let i = 0; i < 32 && length(d = f.read(web ? MT76_RECORD : 32768)); i++) {
 		got = true;
-		if (!discard) tlv(0xf1, id + d);
+		if (!discard) web ? web.data(id, d) : tlv(0xf1, chr(id) + d);
 	}
 	f.close();
 	return got;
 }
 
-// The user's own interfaces that are up on a phy
-function vifs(phy) {
+// The user's own interfaces on a phy, those that are up or all
+function vifs(phy, all) {
 	return filter(fs.lsdir('/sys/class/net') ?? [], (d) => index(d, 'fft-') != 0 &&
 		trim(fs.readfile(`/sys/class/net/${d}/phy80211/name`) ?? '') == phy &&
-		(+trim(fs.readfile(`/sys/class/net/${d}/flags`) ?? '0') & 1));
+		(all || +trim(fs.readfile(`/sys/class/net/${d}/flags`) ?? '0') & 1));
 }
 
 // Reports radios whose channel is pinned by an interface in use. One without a channel, like
@@ -104,6 +107,8 @@ function report_busy() {
 		}
 	let s = sprintf('%J', busy);
 	if (s != busy_last) msg({ busy });
+	// the driver was loaded again, start over
+	if (web && join(' ', names) != join(' ', sort(filter(fs.lsdir(DBG) ?? [], driver)))) uloop.end();
 	busy_last = s;
 }
 
@@ -120,6 +125,8 @@ function trigger(r) {
 
 function tune(r) {
 	let s = r.steps[r.step];
+	// mac80211 goes to its default channel first, do not sample that
+	if (r.mt76 && !r.follow) put(r.phy, 'spectral_scan_ctl', 'disable');
 	return (r.follow ? null : run(`iw dev fft-${r.phy} set freq ${s[0]} ${s[1]}`)) ??
 		(needs_cck(r) ? cck_disable(r.phy, false) : null) ??
 		(r.ath10k ? put(r.phy, 'spectral_bins', ATH10K_BINS[s[1]]) : null) ??
@@ -186,19 +193,33 @@ function info() {
 	msg({ phys, model: trim(fs.readfile('/tmp/sysinfo/model') ?? 'unknown') });
 }
 
-signal('SIGPIPE', 'ignore');
-uloop.init();
-report_busy();
-info();
-
-let input = uloop.handle(fs.stdin, () => {
-	let l = fs.stdin.read('line');
-	if (!length(l)) return uloop.end();
-	let c = json(l);
+function execute(c) {
 	stop(c.phy);
 	if (!c.takeover) restore(c.phy);
-	msg({ ack: c.id, error: c.stop ? null : start(c) });
-}, uloop.ULOOP_READ);
+	return c.stop ? null : start(c);
+}
+
+signal('SIGPIPE', 'ignore');
+uloop.init();
+info();
+// clean up after an agent that was killed
+for (let phy in names)
+	if (fs.access(`/sys/class/net/fft-${phy}`)) {
+		run(`iw dev fft-${phy} del`);
+		for (let d in vifs(phy, true)) run(`ip link set ${d} up`);
+	}
+report_busy();
+
+let input;
+if (web)
+	web.start(ARGV[0], ARGV[1], execute);
+else
+	input = uloop.handle(fs.stdin, () => {
+		let l = fs.stdin.read('line');
+		if (!length(l)) return uloop.end();
+		let c = json(l);
+		msg({ ack: c.id, error: execute(c) });
+	}, uloop.ULOOP_READ);
 
 function service(r) {
 	if (drain(r.phy)) r.data_at = now();
@@ -213,16 +234,20 @@ function service(r) {
 	r.hop_at = now() + r.dwell;
 }
 
-timer = uloop.timer(40, () => {
+const TICK = web ? 10 : 40;
+timer = uloop.timer(TICK, () => {
 	for (let r in values(active)) service(r);
+	web?.tick();
 	let t = now();
 	if (t >= beat_at) { msg({ beat: true }); beat_at = t + 1000; }
 	if (t >= busy_at) { report_busy(); busy_at = now() + 3000; }
-	timer.set(40);
+	timer.set(TICK);
 });
 
-uloop.run();
+let failure;
+try { uloop.run(); } catch (e) { failure = e; }
 for (let phy in names) {
 	stop(phy);
 	restore(phy);
 }
+if (failure) die(failure);
