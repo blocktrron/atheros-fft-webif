@@ -90,7 +90,8 @@ function vifs(phy) {
 		(+trim(fs.readfile(`/sys/class/net/${d}/flags`) ?? '0') & 1));
 }
 
-// Reports radios whose channel is pinned by an interface in use
+// Reports radios whose channel is pinned by an interface in use. One without a channel, like
+// a client that is not connected, also keeps us from tuning.
 function report_busy() {
 	let busy = {};
 	for (let phy in fs.lsdir(DBG) ?? [])
@@ -99,6 +100,7 @@ function report_busy() {
 			let m = match(p.read('all') ?? '', /channel [0-9]+ \(([0-9]+) MHz\), width: ([0-9]+) MHz[^,]*, center1: ([0-9]+)/);
 			p.close();
 			if (m) busy[phy] = { dev, freq: +m[1], width: +m[2], center: +m[3] };
+			else busy[phy] ??= { dev };
 		}
 	let s = sprintf('%J', busy);
 	if (s != busy_last) msg({ busy });

@@ -240,7 +240,7 @@ class Radio:
         self.min_period = 10 if self.driver == "mt76" else 0
         self.cfg = cfg or {"on": True, "tune": self.default_tune(),
                            "period": 40 if self.driver == "mt76" else 20, "dwell": 60, "takeover": False}
-        self.busy = self.error = None
+        self.busy = self.error = self.blocked = None
         self.parser = Parser(SIZES)
         self.changed = self.usable  # settings the agent has not been sent yet
         self.reset()
@@ -280,6 +280,8 @@ class Radio:
         """(steps, follow): follow means watching the channel an active interface pins."""
         busy = self.busy
         if busy and not self.cfg["takeover"]:
+            if "freq" not in busy:
+                return [], True
             width = "HT20" if busy["width"] <= 20 else \
                 "160MHz" if busy["width"] >= 160 and self.driver == "mt76" and block160(busy["freq"]) else \
                 "80MHz" if busy["width"] >= 80 and block80(busy["freq"]) else \
@@ -289,16 +291,19 @@ class Radio:
 
     def set_busy(self, busy):
         self.busy = busy
-        if self.steps and self.plan()[0] != self.steps:
+        if (self.steps or self.blocked) and self.plan()[0] != self.steps:
             self.changed = True
 
     def command(self, watched):
         """Starts a new grid and returns the agent command for the current settings."""
-        self.changed = False
+        self.changed, self.blocked = False, None
         self.reset()
         if not watched or not self.cfg["on"]:
             return {"phy": self.name, "stop": True}
         self.steps, follow = self.plan()
+        if not self.steps:
+            self.blocked = f"{self.busy['dev']} uses this radio but is not on a channel. Take over the radio to sample."
+            return {"phy": self.name, "stop": True}
         self.grid = Grid(self.steps, self.driver)
         return {"phy": self.name, "steps": self.steps, "follow": follow,
                 "takeover": self.cfg["takeover"], "dwell": self.cfg["dwell"],
@@ -435,7 +440,7 @@ class Hub:
         elif "ack" in m:
             if self.pending and m["ack"] == self.pending[0]:
                 radio, self.pending = self.pending[1], None
-                radio.error = m.get("error")
+                radio.error = m.get("error") or radio.blocked
         elif "error" in m:
             if radio := self.radio(m["phy"]):
                 radio.error = m["error"]

@@ -90,7 +90,7 @@ function update(r){
  const wide=f=>r.driver!=='ath9k'&&r.vht&&[5180,5260,5500,5580,5660,5745].some(b=>f===b&&[0,20,40,60].every(x=>has(b+x)));
  const wide160=f=>r.driver==='mt76'&&r.bw160&&[5180,5500].some(b=>f===b&&[0,20,40,60,80,100,120,140].every(x=>has(b+x)));
  const row=(f,w)=>[f+':'+w,`Ch ${chan(f)}  ${f} MHz  ${w}`];
- if(pinned)options(q('tune'),[['',[['pinned',`Ch ${chan(b.freq)}  ${b.freq} MHz (set by ${b.dev})`]]]],'pinned');
+ if(pinned)options(q('tune'),[['',[['pinned',b.freq?`Ch ${chan(b.freq)}  ${b.freq} MHz (set by ${b.dev})`:`No channel (${b.dev})`]]]],'pinned');
  else options(q('tune'),[['Sweep',sweeps],['2.4 GHz',two.flatMap(f=>[row(f,'HT20'),...(has(f+20)?[row(f,'HT40+')]:[]),...(has(f-20)?[row(f,'HT40-')]:[])])],
   ['5 GHz',five.flatMap(f=>{const k=f<5745?(f-5180)/20:(f-5745)/20,up=k%2===0;return[row(f,'HT20'),...(up&&has(f+20)?[row(f,'HT40+')]:[]),...(!up&&has(f-20)?[row(f,'HT40-')]:[]),...(wide(f)?[row(f,'80MHz')]:[]),...(wide160(f)?[row(f,'160MHz')]:[])]})]].filter(g=>g[1].length),cfg.tune);
  q('on').checked=on;q('on').disabled=!r.usable;q('tune').disabled=!!pinned;q('tunebox').hidden=q('csv').hidden=!on;

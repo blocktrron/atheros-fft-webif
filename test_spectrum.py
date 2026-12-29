@@ -124,6 +124,28 @@ class Test(unittest.TestCase):
         hub.on_message({"model": "test", "phys": [phy("phy0"), phy("phy1")]})
         self.assertEqual([r.cfg["on"] for r in hub.radios], [False, True])
 
+    def test_interface_without_a_channel(self):
+        hub = self.hub([{"name": "phy0", "driver": "ath9k", "vht": False, "spectral": True, "freqs": [2412]}])
+        r, = hub.radios
+        ack = lambda: hub.on_message({"ack": 1})
+        hub.on_message({"busy": {"phy0": {"dev": "sta0"}}})
+        hub.pending = 1, r
+        self.assertTrue(r.command(True)["stop"])
+        ack()
+        self.assertIn("sta0", r.error)
+        hub.on_message({"busy": {"phy0": {"dev": "sta0"}}})
+        self.assertFalse(r.changed)
+        # connected now
+        hub.on_message({"busy": {"phy0": {"dev": "sta0", "freq": 2412, "width": 20, "center": 2412}}})
+        self.assertTrue(r.changed)
+        hub.pending = 1, r
+        self.assertEqual(r.command(True)["steps"], [[2412, "HT20"]])
+        ack()
+        self.assertIsNone(r.error)
+        hub.on_message({"busy": {"phy0": {"dev": "sta0"}}})
+        r.configure({"takeover": True})
+        self.assertFalse(r.command(True)["follow"])
+
     def test_radio_without_spectral_support(self):
         phy = lambda n, ok: {"name": n, "driver": "ath9k", "vht": False, "spectral": ok, "freqs": [5180]}
         hub = self.hub([phy("phy0", False), phy("phy1", True)])
