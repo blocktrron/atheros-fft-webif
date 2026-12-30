@@ -1,6 +1,9 @@
 import json
+import shutil
+import subprocess
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -11,6 +14,7 @@ class Test(unittest.TestCase):
     def test_wire_sizes(self):
         self.assertEqual((s.HT20.itemsize + 3, s.HT40.itemsize + 3), (76, 155))
         self.assertEqual(s.ATH10K.itemsize + 3, 29)
+        self.assertEqual(s.IQ.itemsize + 3, 28)
 
     def test_parser_split_and_resync(self):
         one = s.encode(5180, "HT20", np.full(56, -100.0))
@@ -52,6 +56,53 @@ class Test(unittest.TestCase):
             self.assertEqual((start, mw.shape), (5168, (1, 128)))
             self.assertAlmostEqual(10 * np.log10(mw.sum()), -65, places=3)
 
+    def iq(self, *args, **head):
+        """Has the page's code decode one simulated mt76 record, with header fields replaced as given"""
+        np.random.seed(0)  # the record has random phases
+        rec = bytearray(s.encode(*args, "mt76"))
+        h = np.frombuffer(rec, s.IQ, 1, offset=3)
+        for k, v in head.items():
+            h[k] = v
+        out = subprocess.run(["node", "-e", """
+            const fs = require("fs"), rec = fs.readFileSync(0);
+            const decode = eval(fs.readFileSync(process.argv[1], "utf8") + ";decodeIq");
+            const r = decode(new Uint8Array([0, 0, 0, 0, ...rec]).buffer, 4);
+            console.log(JSON.stringify(r && [r.start, r.rows, [...r.sum], [...r.peak]]))""",
+                              str(s.HERE / "static/iq.js")], input=rec, capture_output=True, check=True)
+        r = json.loads(out.stdout)
+        return r and (r[0], r[1], np.array(r[2]) / r[1], np.array(r[3]))
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_iq_tone_lands_on_frequency(self):
+        for freq, width, at in ((2437, "HT20", 2440), (2472, "HT40-", 2450), (5180, "HT40+", 5205),
+                                (5785, "80MHz", 5800), (5180, "160MHz", 5321.25)):
+            start, n = s.span(freq, width, "mt76")
+            i = round((at - start) / s.DF["mt76"])
+            dbm = np.full(n, -120.0)
+            dbm[i] = -60
+            got, rows, avg, peak = self.iq(freq, width, dbm)
+            self.assertEqual((got, rows, len(avg)), (start, 8192 // n - 1, n))
+            self.assertEqual((avg.argmax(), peak.argmax()), (i, i))
+            # the window spreads a tone over three bins
+            self.assertAlmostEqual(10 * np.log10(avg[i - 1:i + 2].sum()), -60, delta=.2)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_iq_header(self):
+        dbm = np.full(64, -90.0)
+        want = self.iq(2437, "HT20", dbm)
+        np.testing.assert_array_equal(self.iq(2437, "HT20", dbm, rate=0)[2], want[2])  # old driver
+        self.assertEqual(len(self.iq(2437, "HT20", dbm, rate=80)[2]), 64)
+        for bad in ({"rate": 10}, {"rate": 50}, {"width": 0}, {"freq": 0}):
+            self.assertIsNone(self.iq(2437, "HT20", dbm, **bad), bad)
+
+    def test_iq_resync(self):
+        one = s.encode(5180, "80MHz", np.full(256, -100.0), "mt76")
+        p, got = s.Parser(s.SIZES), []
+        stream = one + one[:1000] + one + one  # the rest of a record is missing
+        for i in range(0, len(stream), 32768):
+            got += p.feed(stream[i:i + 32768])
+        self.assertEqual((got[0][1], got[-1][1]), (one[3:], one[3:]))
+
     def hub(self, phys):
         hub = s.Hub(SimpleNamespace(demo=False))
         hub.busy = {}
@@ -85,6 +136,28 @@ class Test(unittest.TestCase):
         hub.on_message({"model": "test", "phys": [phy("phy0"), phy("phy1")]})
         self.assertEqual([r.cfg["on"] for r in hub.radios], [False, True])
 
+    def test_interface_without_a_channel(self):
+        hub = self.hub([{"name": "phy0", "driver": "ath9k", "vht": False, "spectral": True, "freqs": [2412]}])
+        r, = hub.radios
+        ack = lambda: hub.on_message({"ack": 1})
+        hub.on_message({"busy": {"phy0": {"dev": "sta0"}}})
+        hub.pending = 1, r
+        self.assertTrue(r.command(True)["stop"])
+        ack()
+        self.assertIn("sta0", r.error)
+        hub.on_message({"busy": {"phy0": {"dev": "sta0"}}})
+        self.assertFalse(r.changed)
+        # connected now
+        hub.on_message({"busy": {"phy0": {"dev": "sta0", "freq": 2412, "width": 20, "center": 2412}}})
+        self.assertTrue(r.changed)
+        hub.pending = 1, r
+        self.assertEqual(r.command(True)["steps"], [[2412, "HT20"]])
+        ack()
+        self.assertIsNone(r.error)
+        hub.on_message({"busy": {"phy0": {"dev": "sta0"}}})
+        r.configure({"takeover": True})
+        self.assertFalse(r.command(True)["follow"])
+
     def test_radio_without_spectral_support(self):
         phy = lambda n, ok: {"name": n, "driver": "ath9k", "vht": False, "spectral": ok, "freqs": [5180]}
         hub = self.hub([phy("phy0", False), phy("phy1", True)])
@@ -107,6 +180,27 @@ class Test(unittest.TestCase):
                           [5660, "HT40+"], [5700, "HT20"], [5745, "80MHz"], [5825, "HT20"]])
         with self.assertRaises(ValueError):
             s.steps_for("5660:80MHz", r10)
+
+    def test_mt76_settings(self):
+        phy = {"name": "phy1", "driver": "mt76", "vht": True, "bw160": True, "spectral": True,
+               "freqs": [*range(5180, 5321, 20), *range(5500, 5701, 20)]}
+        self.assertEqual(s.steps_for("5180:160MHz", phy), [[5180, "160MHz"]])
+        for other in ({"bw160": False}, {"driver": "ath10k"}, {"freqs": phy["freqs"][1:]}):
+            with self.assertRaises(ValueError):
+                s.steps_for("5180:160MHz", {**phy, **other})
+        self.assertEqual(s.steps_for("sweep5", phy), [[5180, "160MHz"], [5500, "160MHz"], [5660, "HT40+"], [5700, "HT20"]])
+        hub = self.hub([phy])
+        r, = hub.radios
+        r.configure({"period": 0})
+        self.assertEqual(r.command(True)["period"], 10)
+        for width, centre, want in ((160, 5250, "160MHz"), (80, 5210, "80MHz"), (40, 5190, "HT40+"), (20, 5180, "HT20")):
+            hub.on_message({"busy": {"phy1": {"dev": "ap0", "freq": 5180, "width": width, "center": centre}}})
+            self.assertEqual(r.command(True)["steps"], [[5180, want]])
+        one = s.encode(5180, "HT20", np.full(64, -100.0), "mt76")
+        with mock.patch.object(s, "broadcast") as sent:
+            r.on_data(one[:100])
+            r.on_data(one[100:])
+        self.assertEqual(sent.call_args_list, [mock.call(hub.clients, b"\x02\0\0\0" + one)])
 
 
 if __name__ == "__main__":

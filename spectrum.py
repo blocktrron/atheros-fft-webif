@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live spectrum and waterfall viewer for ath9k and ath10k radios on a remote OpenWrt AP."""
+"""Live spectrum and waterfall viewer for ath9k, ath10k and mt7981 radios on a remote OpenWrt AP."""
 import argparse
 import asyncio
 import json
@@ -16,7 +16,7 @@ from websockets.datastructures import Headers
 from websockets.http11 import Response
 
 HERE = Path(__file__).resolve().parent
-DF = {"ath9k": 0.3125, "ath10k": 0.34375}  # MHz per FFT bin
+DF = {"ath9k": 0.3125, "ath10k": 0.34375, "mt76": 0.3125}  # MHz per FFT bin
 MISSING = -32768
 
 # drivers/net/wireless/ath/spectral_common.h (packed, big endian), without the 3 byte TLV header
@@ -30,9 +30,17 @@ ATH10K = np.dtype([("width", "u1"), ("freq", ">u2"), ("freq2", ">u2"), ("noise",
                    ("max_mag", ">u2"), ("gain", ">u2"), ("base_pwr", ">u2"), ("tsf", ">u8"),
                    ("max_idx", "i1"), ("rssi", "i1"), ("relpwr", "u1"), ("avgpwr", "u1"),
                    ("max_exp", "u1")])  # followed by 64, 128 or 256 bins
+# drivers/net/wireless/mediatek/mt76/mt7915/spectral.h, followed by 16 bit I/Q pairs of one antenna
+IQ = np.dtype([("width", "u1"), ("freq", ">u2"), ("centre", ">u2"), ("band", "u1"), ("antenna", "u1"),
+               ("bits", "u1"), ("noise", "i1"), ("tap", ">u2"), ("rate", ">u2"), ("seq", ">u4"),
+               ("time", ">u8")])
+IQ_TYPE, IQ_MAX = 0x80, 8192  # samples per capture
+IQ_LEVEL = {2: -129, 5: -122}  # see static/iq.js, which makes the spectrum of these samples
 SIZES = {1: {HT20.itemsize}, 2: {HT40.itemsize},
-         3: {ATH10K.itemsize + n for n in (64, 128, 256)}}
+         3: {ATH10K.itemsize + n for n in (64, 128, 256)},
+         IQ_TYPE: range(IQ.itemsize + 8, IQ.itemsize + 4 * IQ_MAX + 1, 8)}
 BLOCKS80 = (5180, 5260, 5500, 5580, 5660, 5745)  # lowest channel of each 80 MHz block
+BLOCKS160 = (5180, 5500)
 MSG, DATA = 0xF0, 0xF1
 AGENT = {MSG: range(16384), DATA: range(1, 32770)}  # framing around the radios' own streams
 
@@ -114,16 +122,22 @@ def block80(freq):
     return next((b for b in BLOCKS80 if b <= freq <= b + 60 and (freq - b) % 20 == 0), None)
 
 
+def block160(freq):
+    return next((b for b in BLOCKS160 if b <= freq <= b + 140 and (freq - b) % 20 == 0), None)
+
+
 def span(freq, width, driver="ath9k"):
     """(frequency of bin 0, number of bins) of the samples for a tuning"""
-    if width == "80MHz":
+    if width == "160MHz":
+        centre = block160(freq) + 70
+    elif width == "80MHz":
         centre = block80(freq) + 30
     else:
         centre = freq + {"HT20": 0, "HT40+": 10, "HT40-": -10}[width]
     if driver == "ath9k":
         n = 56 if width == "HT20" else 128
     else:
-        n = {"HT20": 64, "80MHz": 256}.get(width, 128)
+        n = {"HT20": 64, "80MHz": 256, "160MHz": 512}.get(width, 128)
     return centre - n / 2 * DF[driver], n
 
 
@@ -163,15 +177,20 @@ class Grid:
 def steps_for(tune, radio):
     """Translates the UI's tuning choice to [[freq, width], ...] the radio supports."""
     have = set(radio["freqs"])
-    vht = radio["driver"] == "ath10k" and radio["vht"]
+    vht = radio["driver"] != "ath9k" and radio["vht"]
     whole80 = [b for b in BLOCKS80 if vht and {b, b + 20, b + 40, b + 60} <= have]
+    whole160 = [b for b in BLOCKS160 if radio["driver"] == "mt76" and radio.get("bw160")
+                and {*range(b, b + 141, 20)} <= have]
     if tune in ("sweep2", "sweep5"):
         if tune == "sweep2":
             hi = max((f for f in have if f <= 2472), default=0)
             steps = [[2412, "HT40+"], [hi, "HT40-"]]
         else:
-            steps = [[b, "80MHz"] for b in whole80]
-            covered = {b + x for b in whole80 for x in (0, 20, 40, 60)}
+            steps = [[b, "160MHz"] for b in whole160]
+            covered = {b + x for b in whole160 for x in range(0, 160, 20)}
+            whole80 = [b for b in whole80 if b not in covered]
+            steps += [[b, "80MHz"] for b in whole80]
+            covered |= {b + x for b in whole80 for x in (0, 20, 40, 60)}
             pairs = [f for f in (*range(5180, 5320, 40), *range(5500, 5700, 40), 5745, 5785)
                      if {f, f + 20} <= have - covered]
             steps += [[f, "HT40+"] for f in pairs]
@@ -182,8 +201,9 @@ def steps_for(tune, radio):
         if not steps:
             raise ValueError("this radio does not support that band")
         return sorted(steps)
-    m = re.fullmatch(r"(\d{4}):(HT20|HT40\+|HT40-|80MHz)", str(tune))
-    if not m or int(m[1]) not in have or m[2] == "80MHz" and block80(int(m[1])) not in whole80:
+    m = re.fullmatch(r"(\d{4}):(HT20|HT40\+|HT40-|80MHz|160MHz)", str(tune))
+    if not m or int(m[1]) not in have or m[2] == "80MHz" and block80(int(m[1])) not in whole80 \
+            or m[2] == "160MHz" and block160(int(m[1])) not in whole160:
         raise ValueError(f"channel not available: {tune}")
     return [[int(m[1]), m[2]]]
 
@@ -195,9 +215,11 @@ class Radio:
         self.hub, self.index, self.info = hub, index, info
         self.name, self.driver = info["name"], info["driver"]
         self.usable = bool(info["spectral"] and info["freqs"])
-        self.cfg = cfg or {"on": True, "tune": self.default_tune(), "period": 20, "dwell": 60,
-                           "takeover": False}
-        self.busy = self.error = None
+        # mt76 counts the period in ms and sends 64 KiB for each one
+        self.min_period = 10 if self.driver == "mt76" else 0
+        self.cfg = cfg or {"on": True, "tune": self.default_tune(),
+                           "period": 40 if self.driver == "mt76" else 20, "dwell": 60, "takeover": False}
+        self.busy = self.error = self.blocked = None
         self.parser = Parser(SIZES)
         self.changed = self.usable  # settings the agent has not been sent yet
         self.reset()
@@ -215,14 +237,14 @@ class Radio:
     def state(self):
         g = self.grid
         return {**self.info, "usable": self.usable, "cfg": self.cfg, "busy": self.busy, "error": self.error,
-                "grid": g and {"f0": g.f0, "df": g.df, "n": g.n, "steps": self.steps}}
+                "grid": g and {"f0": g.f0, "df": g.df, "n": g.n, "steps": self.steps, "sweep": len(self.steps) > 1}}
 
     def configure(self, new):
         cfg = dict(self.cfg)
         if "tune" in new:
             cfg["tune"] = str(new["tune"])
         if "period" in new:
-            cfg["period"] = min(255, max(0, int(new["period"])))
+            cfg["period"] = min(255, max(self.min_period, int(new["period"])))
         if "dwell" in new:
             cfg["dwell"] = min(1000, max(40, int(new["dwell"])))
         for k in ("on", "takeover"):
@@ -237,7 +259,10 @@ class Radio:
         """(steps, follow): follow means watching the channel an active interface pins."""
         busy = self.busy
         if busy and not self.cfg["takeover"]:
+            if "freq" not in busy:
+                return [], True
             width = "HT20" if busy["width"] <= 20 else \
+                "160MHz" if busy["width"] >= 160 and self.driver == "mt76" and block160(busy["freq"]) else \
                 "80MHz" if busy["width"] >= 80 and block80(busy["freq"]) else \
                 "HT40+" if busy["center"] > busy["freq"] else "HT40-"
             return [[busy["freq"], width]], True
@@ -245,16 +270,19 @@ class Radio:
 
     def set_busy(self, busy):
         self.busy = busy
-        if self.steps and self.plan()[0] != self.steps:
+        if (self.steps or self.blocked) and self.plan()[0] != self.steps:
             self.changed = True
 
     def command(self, watched):
         """Starts a new grid and returns the agent command for the current settings."""
-        self.changed = False
+        self.changed, self.blocked = False, None
         self.reset()
         if not watched or not self.cfg["on"]:
             return {"phy": self.name, "stop": True}
         self.steps, follow = self.plan()
+        if not self.steps:
+            self.blocked = f"{self.busy['dev']} uses this radio but is not on a channel. Take over the radio to sample."
+            return {"phy": self.name, "stop": True}
         self.grid = Grid(self.steps, self.driver)
         return {"phy": self.name, "steps": self.steps, "follow": follow,
                 "takeover": self.cfg["takeover"], "dwell": self.cfg["dwell"],
@@ -268,6 +296,10 @@ class Radio:
     def on_data(self, data):
         batch = {}
         for typ, payload in self.parser.feed(data):
+            if typ == IQ_TYPE:  # the browser does the FFT
+                broadcast(self.hub.clients, struct.pack("<HH", 2, self.index) +
+                          struct.pack(">BH", typ, len(payload)) + payload)
+                continue
             # keep order between steps: flush when the tuning changes
             key = (typ, payload[1:3])
             if batch and key not in batch:
@@ -379,7 +411,7 @@ class Hub:
             self.status.update(connected=True, model=m["model"], error=None)
             if not any(r.info["spectral"] for r in self.radios):
                 raise RuntimeError(f"{m['model']}: the driver was built without spectral scan support "
-                                   "(needs CONFIG_PACKAGE_ATH_SPECTRAL)")
+                                   "(needs CONFIG_PACKAGE_ATH_SPECTRAL, or CONFIG_MT7915_SPECTRAL on MT7981)")
             for r in self.radios:
                 r.set_busy(self.busy.get(r.name))
             self.wake.set()
@@ -391,7 +423,7 @@ class Hub:
         elif "ack" in m:
             if self.pending and m["ack"] == self.pending[0]:
                 radio, self.pending = self.pending[1], None
-                radio.error = m.get("error")
+                radio.error = m.get("error") or radio.blocked
         elif "error" in m:
             if radio := self.radio(m["phy"]):
                 radio.error = m["error"]
@@ -454,8 +486,9 @@ class Hub:
         freqs = [*range(2412, 2463, 5), *range(5180, 5321, 20), *range(5500, 5701, 20),
                  *range(5745, 5826, 20)]
         self.on_message({"model": "Simulated AP",
-                         "phys": [{"name": n, "driver": d, "freqs": freqs, "vht": d == "ath10k", "spectral": True}
-                                  for n, d in (("phy0", "ath9k"), ("phy1", "ath10k"))]})
+                         "phys": [{"name": n, "driver": d, "freqs": freqs, "vht": d != "ath9k", "bw160": False,
+                                   "spectral": True}
+                                  for n, d in (("phy0", "ath9k"), ("phy1", "ath10k"), ("phy2", "mt76"))]})
         async with Background(self.controller(send)) as bg:
             while True:
                 await asyncio.sleep(0.04)
@@ -501,8 +534,26 @@ class Background:
         await asyncio.gather(*self.tasks, return_exceptions=True)
 
 
+def encode_iq(freq, width, dbm):
+    """Builds one mt76 record from per-bin dBm, [bins] or [time, bins]."""
+    dbm = np.atleast_2d(dbm)
+    bins, size = dbm.shape[1], 2 * dbm.shape[1]
+    dbm = np.repeat(dbm, -(-IQ_MAX // size // len(dbm)), axis=0)[:IQ_MAX // size]
+    spec = np.zeros((len(dbm), size), complex)
+    spec[:, size // 4:size // 4 + bins] = 10 ** ((dbm - IQ_LEVEL[freq // 1000]) / 20) * \
+        np.exp(2j * np.pi * np.random.random(bins))
+    x = (np.fft.ifft(np.fft.ifftshift(spec, axes=1), axis=1) * size).ravel()
+    mhz = round(bins * DF["mt76"])
+    head = np.array((mhz, freq, round(span(freq, width, "mt76")[0] + mhz / 2), freq > 5000, 0, 14, -95,
+                     0x104, 2 * mhz, int(time.monotonic() * 1000) & 0xffffffff, 0), IQ)
+    data = np.clip(np.round(np.stack((x.real, x.imag), 1)), -8192, 8191).astype(">i2")
+    return struct.pack(">BH", IQ_TYPE, head.nbytes + data.nbytes) + head.tobytes() + data.tobytes()
+
+
 def encode(freq, width, dbm, driver="ath9k"):
     """Builds a driver-format sample from per-bin dBm (demo source and tests)."""
+    if driver == "mt76":
+        return encode_iq(freq, width, dbm)
     mw = 10 ** (np.asarray(dbm) / 10)
     mag = np.sqrt(mw / mw.max()) * 255
     exp = 0
@@ -541,17 +592,23 @@ def demo_samples(freq, width, count, driver):
         p += 10 ** (-85 / 10) * np.exp(-((f - 5186) / .3) ** 2)
         hop = 2402 + random.randrange(79)
         p += 10 ** (-70 / 10) * np.exp(-((f - hop) / .5) ** 2)
-        out.append(encode(freq, width, 10 * np.log10(p), driver))
-    return b"".join(out)
+        out.append(10 * np.log10(p))
+    if driver == "mt76":
+        return encode(freq, width, out, driver)
+    return b"".join(encode(freq, width, dbm, driver) for dbm in out)
+
+
+FILES = {"/": ("index.html", "text/html"), "/iq.js": ("iq.js", "text/javascript")}
 
 
 def http(connection, request):
     if request.path == "/ws":
         return None
-    if request.path != "/":
+    if request.path not in FILES:
         return connection.respond(404, "not found\n")
-    body = (HERE / "static/index.html").read_bytes()
-    return Response(200, "OK", Headers({"Content-Type": "text/html; charset=utf-8",
+    name, kind = FILES[request.path]
+    body = (HERE / "static" / name).read_bytes()
+    return Response(200, "OK", Headers({"Content-Type": f"{kind}; charset=utf-8",
                                         "Content-Length": str(len(body)),
                                         "Cache-Control": "no-store", "Connection": "close"}), body)
 
